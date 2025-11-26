@@ -1,10 +1,12 @@
 import discord
 from discord.ext import commands
 import os
+import sys
 from dotenv import load_dotenv
 
 from ..utils.logger import setup_logger
 from ..utils.error_handler import ErrorHandler
+from ..database.connection import init_database
 
 
 class MusicBot(commands.Bot):
@@ -52,8 +54,19 @@ class MusicBot(commands.Bot):
         """Set up the bot when it's ready."""
         self.logger.info("Setting up bot...")
         
+        # Initialize database
+        try:
+            init_database()
+            self.logger.info("Database initialized successfully")
+        except Exception as e:
+            self.logger.error(f"Failed to initialize database: {e}")
+            raise
+        
         # Load cogs
         await self.load_cogs()
+        
+        # Call setup hooks for loaded cogs
+        await self.setup_cog_hooks()
         
         # Set up event listeners
         self.setup_listeners()
@@ -67,7 +80,9 @@ class MusicBot(commands.Bot):
         # List of cogs to load
         cogs_to_load = [
             "src.cogs.help",
-            "src.cogs.music"
+            "src.cogs.music",
+            "src.cogs.playlist",
+            "src.cogs.admin"
         ]
         
         for cog in cogs_to_load:
@@ -76,6 +91,16 @@ class MusicBot(commands.Bot):
                 self.logger.info(f"Loaded cog: {cog}")
             except Exception as e:
                 self.logger.error(f"Failed to load cog {cog}: {e}")
+    
+    async def setup_cog_hooks(self):
+        """Call setup hooks for all loaded cogs."""
+        for cog_name, cog in self.cogs.items():
+            if hasattr(cog, 'setup_hook'):
+                try:
+                    await cog.setup_hook()
+                    self.logger.info(f"Called setup hook for cog: {cog_name}")
+                except Exception as e:
+                    self.logger.error(f"Failed to call setup hook for cog {cog_name}: {e}")
     
     def setup_listeners(self):
         """Set up event listeners."""

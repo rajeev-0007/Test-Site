@@ -5,6 +5,9 @@ import yt_dlp
 from typing import Optional, List
 
 from ..utils.logger import get_logger
+from ..database.connection import get_db
+from ..database.dao import MusicQueueDAO, GuildDAO
+from ..database.permissions import has_permission, PermissionLevel
 
 
 class Music(commands.Cog):
@@ -37,9 +40,8 @@ class Music(commands.Cog):
         
         self.ytdl = yt_dlp.YoutubeDL(self.ytdl_format_options)
         
-        # Voice state management
+        # Voice state management - keep for runtime, but persist to DB
         self.voice_clients = {}
-        self.queues = {}
     
     class YTDLSource(discord.PCMVolumeTransformer):
         """YouTube audio source for Discord voice client."""
@@ -70,10 +72,9 @@ class Music(commands.Cog):
             return cls(discord.FFmpegPCMAudio(filename, **cls.ffmpeg_options), data=data)
     
     def get_queue(self, guild_id: int) -> List:
-        """Get or create queue for a guild."""
-        if guild_id not in self.queues:
-            self.queues[guild_id] = []
-        return self.queues[guild_id]
+        """Get queue from database for a guild."""
+        with next(get_db()) as db:
+            return MusicQueueDAO.get_queue_songs(db, guild_id)
     
     async def join_voice_channel(self, ctx: commands.Context):
         """Join the voice channel of the command author."""
@@ -95,60 +96,101 @@ class Music(commands.Cog):
     
     async def play_next(self, ctx: commands.Context):
         """Play the next song in the queue."""
-        queue = self.get_queue(ctx.guild.id)
-        
-        if not queue:
-            # No more songs, disconnect after a delay
-            await asyncio.sleep(300)  # 5 minutes
-            if ctx.voice_client and not ctx.voice_client.is_playing():
-                await ctx.voice_client.disconnect()
-                del self.voice_clients[ctx.guild.id]
-            return
-        
-        # Get next song
-        song = queue.pop(0)
-        
-        try:
+        with next(get_db()) as db:
+            # Get next song from database
+            next_song = MusicQueueDAO.get_next_song(db, ctx.guild.id)
+            
+            if not next_song:
+                # No more songs, update database and disconnect after a delay
+                MusicQueueDAO.update_current_song(db, ctx.guild.id, is_playing=False)
+                await asyncio.sleep(300)  # 5 minutes
+                if ctx.voice_client and not ctx.voice_client.is_playing():
+                    await ctx.voice_client.disconnect()
+                    if ctx.guild.id in self.voice_clients:
+                        del self.voice_clients[ctx.guild.id]
+                return
+            
             # Create audio source
-            player = await self.YTDLSource.from_url(
-                self.ytdl, 
-                song['url'], 
-                loop=self.bot.loop, 
-                stream=True
-            )
-            
-            # Play the song
-            ctx.voice_client.play(
-                player, 
-                after=lambda e: self.bot.loop.create_task(self.play_next(ctx))
-            )
-            
-            # Send now playing message
-            embed = discord.Embed(
-                title="🎵 Now Playing",
-                description=f"**{player.title}**",
-                color=discord.Color.green()
-            )
-            
-            if player.duration:
-                embed.add_field(name="Duration", value=f"{int(player.duration // 60)}:{int(player.duration % 60):02d}")
-            
-            if player.uploader:
-                embed.add_field(name="Uploader", value=player.uploader)
-            
-            if player.thumbnail:
-                embed.set_thumbnail(url=player.thumbnail)
-            
-            embed.set_footer(text=f"Requested by {song['requester'].name}")
-            
-            await ctx.send(embed=embed)
-            
+            try:
+                player = await self.YTDLSource.from_url(
+                    self.ytdl, 
+                    next_song.url, 
+                    loop=self.bot.loop, 
+                    stream=True
+                )
+                
+                # Update database with current song
+                MusicQueueDAO.update_current_song(
+                    db,
+                    ctx.guild.id,
+                    title=next_song.title,
+                    url=next_song.url,
+                    duration=next_song.duration,
+                    uploader=next_song.uploader,
+                    thumbnail_url=next_song.thumbnail_url,
+                    requester=next_song.requester,
+                    requester_name=next_song.requester_name,
+                    is_playing=True
+                )
+                
+                # Play the song
+                ctx.voice_client.play(
+                    player, 
+                    after=lambda e: self.bot.loop.create_task(self.play_next(ctx))
+                )
+                
+                # Send now playing message
+                embed = discord.Embed(
+                    title="🎵 Now Playing",
+                    description=f"**{player.title}**",
+                    color=discord.Color.green()
+                )
+                
+                if player.duration:
+                    embed.add_field(name="Duration", value=f"{int(player.duration // 60)}:{int(player.duration % 60):02d}")
+                
+                if player.uploader:
+                    embed.add_field(name="Uploader", value=player.uploader)
+                
+                if player.thumbnail:
+                    embed.set_thumbnail(url=player.thumbnail)
+                
+                embed.set_footer(text=f"Requested by {next_song.requester_name}")
+                
+                await ctx.send(embed=embed)
+                
+            except Exception as e:
+                self.logger.error(f"Error playing song: {e}")
+                await ctx.send(f"❌ Error playing song: {str(e)}")
+                await self.play_next(ctx)  # Try next song
+    
+    async def setup_hook(self):
+        """Set up the cog when the bot is ready."""
+        self.logger.info("Setting up Music cog...")
+        
+        # Restore queue states for all guilds the bot is in
+        for guild in self.bot.guilds:
+            await self.restore_queue_state(guild)
+        
+        self.logger.info("Music cog setup complete")
+    
+    async def restore_queue_state(self, guild: discord.Guild):
+        """Restore the queue state for a guild from the database."""
+        try:
+            with next(get_db()) as db:
+                queue_info = MusicQueueDAO.get_or_create_queue(db, guild.id)
+                
+                # If there was a song playing when bot shut down, clear it
+                # but keep the queued songs
+                if queue_info.current_song_title:
+                    self.logger.info(f"Clearing current song for guild {guild.name} after restart")
+                    MusicQueueDAO.update_current_song(db, guild.id, is_playing=False)
+                    
         except Exception as e:
-            self.logger.error(f"Error playing song: {e}")
-            await ctx.send(f"❌ Error playing song: {str(e)}")
-            await self.play_next(ctx)  # Try next song
+            self.logger.error(f"Error restoring queue state for guild {guild.name}: {e}")
     
     @commands.command(name="play", aliases=["p"])
+    @has_permission(PermissionLevel.EVERYONE)
     async def play(self, ctx: commands.Context, *, query: str):
         """Play a song from YouTube or other sources.
         
@@ -174,18 +216,27 @@ class Music(commands.Cog):
             # Take first result
             song_info = info['entries'][0]
             
-            # Add to queue
-            queue = self.get_queue(ctx.guild.id)
-            song = {
-                'title': song_info['title'],
-                'url': song_info['webpage_url'],
-                'requester': ctx.author,
-                'duration': song_info.get('duration'),
-                'uploader': song_info.get('uploader'),
-                'thumbnail': song_info.get('thumbnail')
-            }
-            
-            queue.append(song)
+            # Add to database queue
+            with next(get_db()) as db:
+                # Ensure guild exists in database
+                GuildDAO.get_or_create_guild(db, ctx.guild.id, ctx.guild.name)
+                
+                # Add song to queue
+                queued_song = MusicQueueDAO.add_to_queue(
+                    db,
+                    ctx.guild.id,
+                    title=song_info['title'],
+                    url=song_info['webpage_url'],
+                    duration=song_info.get('duration'),
+                    uploader=song_info.get('uploader'),
+                    thumbnail_url=song_info.get('thumbnail'),
+                    requester=ctx.author.id,
+                    requester_name=ctx.author.name
+                )
+                
+                # Get current queue size
+                queue_songs = MusicQueueDAO.get_queue_songs(db, ctx.guild.id)
+                position = len(queue_songs)
             
             # Send confirmation
             embed = discord.Embed(
@@ -198,7 +249,7 @@ class Music(commands.Cog):
                 duration = int(song_info['duration'])
                 embed.add_field(name="Duration", value=f"{duration // 60}:{duration % 60:02d}")
             
-            embed.add_field(name="Position in Queue", value=str(len(queue)))
+            embed.add_field(name="Position in Queue", value=str(position))
             embed.set_footer(text=f"Requested by {ctx.author.name}")
             
             if song_info.get('thumbnail'):
@@ -215,6 +266,7 @@ class Music(commands.Cog):
             await ctx.send(f"❌ Error playing song: {str(e)}")
     
     @commands.command(name="skip", aliases=["s"])
+    @has_permission(PermissionLevel.EVERYONE)
     async def skip(self, ctx: commands.Context):
         """Skip the currently playing song."""
         if not ctx.voice_client or not ctx.voice_client.is_playing():
@@ -225,26 +277,32 @@ class Music(commands.Cog):
         await ctx.send("⏭️ Skipped current song.")
     
     @commands.command(name="stop", aliases=["disconnect", "dc"])
+    @has_permission(PermissionLevel.EVERYONE)
     async def stop(self, ctx: commands.Context):
         """Stop playing and disconnect from voice channel."""
         if not ctx.voice_client:
             await ctx.send("❌ I'm not connected to a voice channel.")
             return
         
-        # Clear queue
-        if ctx.guild.id in self.queues:
-            self.queues[ctx.guild.id].clear()
+        # Clear queue in database
+        with next(get_db()) as db:
+            MusicQueueDAO.clear_queue(db, ctx.guild.id)
         
         # Stop playing and disconnect
         await ctx.voice_client.disconnect()
         await ctx.send("👋 Disconnected from voice channel.")
     
     @commands.command(name="queue", aliases=["q"])
+    @has_permission(PermissionLevel.EVERYONE)
     async def queue(self, ctx: commands.Context):
         """Show the current music queue."""
-        queue = self.get_queue(ctx.guild.id)
-        
-        if not queue and not (ctx.voice_client and ctx.voice_client.is_playing()):
+        with next(get_db()) as db:
+            queue_songs = MusicQueueDAO.get_queue_songs(db, ctx.guild.id)
+            
+            # Get current song info from database
+            queue_info = MusicQueueDAO.get_or_create_queue(db, ctx.guild.id)
+            
+        if not queue_songs and not (ctx.voice_client and ctx.voice_client.is_playing()):
             await ctx.send("📋 The queue is empty and no song is currently playing.")
             return
         
@@ -253,8 +311,18 @@ class Music(commands.Cog):
             color=discord.Color.purple()
         )
         
-        # Show currently playing song
-        if ctx.voice_client and ctx.voice_client.is_playing():
+        # Show currently playing song from database
+        if queue_info.current_song_title:
+            current_text = f"**{queue_info.current_song_title}**"
+            if queue_info.current_song_requester_name:
+                current_text += f" - {queue_info.current_song_requester_name}"
+            embed.add_field(
+                name="🎶 Now Playing",
+                value=current_text,
+                inline=False
+            )
+        elif ctx.voice_client and ctx.voice_client.is_playing():
+            # Fallback to voice client info
             current_source = ctx.voice_client.source
             if hasattr(current_source, 'title'):
                 embed.add_field(
@@ -264,21 +332,20 @@ class Music(commands.Cog):
                 )
         
         # Show queued songs
-        if queue:
+        if queue_songs:
             queue_text = ""
-            for i, song in enumerate(queue[:10], 1):  # Show first 10 songs
+            for i, song in enumerate(queue_songs[:10], 1):  # Show first 10 songs
                 duration_text = ""
-                if song.get('duration'):
-                    duration = int(song['duration'])
-                    duration_text = f" ({duration // 60}:{duration % 60:02d})"
+                if song.duration:
+                    duration_text = f" ({song.duration // 60}:{song.duration % 60:02d})"
                 
-                queue_text += f"{i}. **{song['title']}**{duration_text} - {song['requester'].name}\n"
+                queue_text += f"{i}. **{song.title}**{duration_text} - {song.requester_name}\n"
             
-            if len(queue) > 10:
-                queue_text += f"... and {len(queue) - 10} more songs"
+            if len(queue_songs) > 10:
+                queue_text += f"... and {len(queue_songs) - 10} more songs"
             
             embed.add_field(
-                name=f"📋 Upcoming Songs ({len(queue)})",
+                name=f"📋 Upcoming Songs ({len(queue_songs)})",
                 value=queue_text,
                 inline=False
             )
@@ -286,6 +353,7 @@ class Music(commands.Cog):
         await ctx.send(embed=embed)
     
     @commands.command(name="volume", aliases=["vol"])
+    @has_permission(PermissionLevel.EVERYONE)
     async def volume(self, ctx: commands.Context, volume: int = None):
         """Adjust the volume of the bot (0-100).
         
@@ -297,12 +365,10 @@ class Music(commands.Cog):
             return
         
         if volume is None:
-            # Show current volume
-            if ctx.voice_client.source and hasattr(ctx.voice_client.source, 'volume'):
-                current_vol = int(ctx.voice_client.source.volume * 100)
-                await ctx.send(f"🔊 Current volume: {current_vol}%")
-            else:
-                await ctx.send("🔊 Current volume: 50% (default)")
+            # Show current volume from database
+            with next(get_db()) as db:
+                queue_info = MusicQueueDAO.get_or_create_queue(db, ctx.guild.id)
+                await ctx.send(f"🔊 Current volume: {queue_info.volume}%")
             return
         
         # Validate volume
@@ -310,13 +376,17 @@ class Music(commands.Cog):
             await ctx.send("❌ Volume must be between 0 and 100.")
             return
         
-        # Set volume
+        # Set volume in database and apply to current source
+        with next(get_db()) as db:
+            MusicQueueDAO.update_volume(db, ctx.guild.id, volume)
+        
         if ctx.voice_client.source:
             ctx.voice_client.source.volume = volume / 100
         
         await ctx.send(f"🔊 Volume set to {volume}%")
     
     @commands.command(name="pause")
+    @has_permission(PermissionLevel.EVERYONE)
     async def pause(self, ctx: commands.Context):
         """Pause the currently playing song."""
         if not ctx.voice_client or not ctx.voice_client.is_playing():
@@ -324,9 +394,15 @@ class Music(commands.Cog):
             return
         
         ctx.voice_client.pause()
+        
+        # Update database
+        with next(get_db()) as db:
+            MusicQueueDAO.update_playback_state(db, ctx.guild.id, is_playing=False, is_paused=True)
+        
         await ctx.send("⏸️ Paused the song.")
     
     @commands.command(name="resume")
+    @has_permission(PermissionLevel.EVERYONE)
     async def resume(self, ctx: commands.Context):
         """Resume the paused song."""
         if not ctx.voice_client or not ctx.voice_client.is_paused():
@@ -334,6 +410,11 @@ class Music(commands.Cog):
             return
         
         ctx.voice_client.resume()
+        
+        # Update database
+        with next(get_db()) as db:
+            MusicQueueDAO.update_playback_state(db, ctx.guild.id, is_playing=True, is_paused=False)
+        
         await ctx.send("▶️ Resumed the song.")
     
     @play.before_invoke
